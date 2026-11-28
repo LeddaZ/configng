@@ -85,6 +85,10 @@ tiers:
       # so headphones pair yet play nothing. Small plugin, inert when no
       # BT adapter is present, so safe out-of-the-box at minimal tier.
       - libspa-0.2-bluetooth
+      # Real-time scheduling for the PipeWire audio thread. pipewire-bin
+      # only recommends it, and desktops install without Recommends.
+      # Without it, audio drops out under CPU load.
+      - rtkit
       # Accelerometer and light sensor: auto-rotate and auto-brightness
       # on convertibles and tablets. GNOME and KDE read it.
       - iio-sensor-proxy
