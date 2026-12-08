@@ -13,9 +13,10 @@ status: supported
 tiers:
   minimal:
     packages:
+      # The first package marks GNOME as installed: keep gnome-session first.
+      - gnome-session
       # Firmware updates; GNOME Settings Device Security reads it.
       - fwupd
-      - gnome-session
       - gnome-shell
       - gnome-control-center
       - gnome-system-monitor
@@ -229,7 +230,7 @@ releases:
       - ubuntu-session
 
   resolute:
-    # Ubuntu 26.04 LTS — same as questing; pavumeter still absent.
+    # Ubuntu 26.04 LTS.
     architectures: [arm64, amd64]
     packages:
       - polkitd
@@ -246,8 +247,6 @@ releases:
       - pipewire-pulse
       - wireplumber
     packages_remove:
-      # pavumeter remains absent from the Ubuntu archive (dropped in plucky).
-      - pavumeter
       - pulseaudio
       - pulseaudio-module-bluetooth
     packages_uninstall:
