@@ -41,7 +41,7 @@ for app in armbian-imager.desktop "Armbian Imager.desktop"; do
 		favorites="${favorites}, '${app}'"
 	fi
 done
-# Full tier apps. VS Code: the new file name, else the old one.
+# VS Code (mid tier): the new file name, else the old one.
 for app in com.microsoft.VSCode.desktop code.desktop; do
 	if [ -f "/usr/share/applications/${app}" ]; then
 		favorites="${favorites}, '${app}'"
@@ -178,4 +178,21 @@ fi
 #compile schemas
 if [ -d /usr/share/glib-2.0/schemas ]; then
 	glib-compile-schemas /usr/share/glib-2.0/schemas
+fi
+
+# GNOME Software: apps from Flathub and from the apt repositories.
+if command -v gnome-software > /dev/null; then
+	# Icons for apt apps. appstream downloads only the metadata by default.
+	icons_conf=/etc/apt/apt.conf.d/60armbian-appstream-icons
+	if [ ! -f "$icons_conf" ]; then
+		cat > "$icons_conf" <<- APT
+		Acquire::IndexTargets::deb::DEP-11-icons::DefaultEnabled "true";
+		Acquire::IndexTargets::deb::DEP-11-icons-hidpi::DefaultEnabled "true";
+		APT
+		apt-get update -qq > /dev/null 2>&1
+	fi
+	if command -v flatpak > /dev/null; then
+		flatpak remote-add --system --if-not-exists flathub \
+			https://dl.flathub.org/repo/flathub.flatpakrepo 2> /dev/null
+	fi
 fi
