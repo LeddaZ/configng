@@ -57,6 +57,8 @@ done
 
 # Tray icons. Debian and Ubuntu use different UUIDs. GNOME skips a missing one.
 extensions="'appindicatorsupport@rgcjonas.gmail.com', 'ubuntu-appindicators@ubuntu.com'"
+# AI agents panel (mid and full tiers). GNOME skips it when not installed.
+extensions="${extensions}, 'armbian-agents@armbian.com'"
 
 # Tiling Shell replaces Ubuntu Tiling Assistant. Debian and Ubuntu do not
 # package it, so get the build for this GNOME version from
@@ -89,6 +91,10 @@ else
 	echo "Warning: Tiling Shell install failed, image has no tiling extension" >&2
 fi
 
+# Top bar: Show Apps and workspace buttons. The branding module installs it.
+[[ -f /usr/share/gnome-shell/extensions/armbian-panel@armbian.com/metadata.json ]] &&
+	extensions="${extensions}, 'armbian-panel@armbian.com'"
+
 cat >> "$keys" <<- EOF
 
 	[org/gnome/shell]
@@ -100,6 +106,14 @@ cat >> "$keys" <<- EOF
 	# tiles on each side, two equal columns in the center.
 	[org/gnome/shell/extensions/tilingshell]
 	layouts-json='[{"id":"Layout 1","tiles":[{"x":0,"y":0,"width":0.22,"height":0.5,"groups":[1,2]},{"x":0,"y":0.5,"width":0.22,"height":0.5,"groups":[1,2]},{"x":0.22,"y":0,"width":0.28,"height":1,"groups":[2,5]},{"x":0.5,"y":0,"width":0.28,"height":1,"groups":[5,3]},{"x":0.78,"y":0,"width":0.22,"height":0.5,"groups":[3,4]},{"x":0.78,"y":0.5,"width":0.22,"height":0.5,"groups":[3,4]}]},{"id":"Layout 2","tiles":[{"x":0,"y":0,"width":0.22,"height":1,"groups":[1]},{"x":0.22,"y":0,"width":0.56,"height":1,"groups":[1,2]},{"x":0.78,"y":0,"width":0.22,"height":1,"groups":[2]}]},{"id":"Layout 3","tiles":[{"x":0,"y":0,"width":0.33,"height":1,"groups":[1]},{"x":0.33,"y":0,"width":0.67,"height":1,"groups":[1]}]},{"id":"Layout 4","tiles":[{"x":0,"y":0,"width":0.67,"height":1,"groups":[1]},{"x":0.67,"y":0,"width":0.33,"height":1,"groups":[1]}]}]'
+
+	# Four fixed workspaces: the top bar has a button for each.
+	# Ubuntu turns on dynamic workspaces in its schema override.
+	[org/gnome/mutter]
+	dynamic-workspaces=false
+
+	[org/gnome/desktop/wm/preferences]
+	num-workspaces=4
 
 	[org/gnome/settings-daemon/plugins/power]
 	sleep-inactive-ac-timeout='0'
@@ -143,6 +157,36 @@ cat >> "$keys" <<- EOF
 
 echo "user-db:user
 system-db:local" >> $profile
+
+# App grid folders: GNOME's defaults, plus Armbian Config and the Ubuntu
+# repository, driver and language tools in System, and Characters and
+# Xournal++ in Utilities.
+# GNOME writes its own defaults only when this list is empty.
+# GNOME 47+ ships the folder names. Older GNOME: the gnome-menus name for
+# Utilities, a plain name for System.
+dirs=/usr/share/desktop-directories
+system_name="name='X-GNOME-Shell-System.directory'\ntranslate=true"
+[ -f "$dirs/X-GNOME-Shell-System.directory" ] || system_name="name='System'\ntranslate=false"
+utilities_name="name='X-GNOME-Shell-Utilities.directory'\ntranslate=true"
+if [ ! -f "$dirs/X-GNOME-Shell-Utilities.directory" ]; then
+	if [ -f "$dirs/X-GNOME-Utilities.directory" ]; then
+		utilities_name="name='X-GNOME-Utilities.directory'\ntranslate=true"
+	else
+		utilities_name="name='Utilities'\ntranslate=false"
+	fi
+fi
+cat > /etc/dconf/db/local.d/00-app-folders <<- EOF
+	[org/gnome/desktop/app-folders]
+	folder-children=['System', 'Utilities']
+
+	[org/gnome/desktop/app-folders/folders/System]
+	$(printf '%b' "$system_name")
+	apps=['nm-connection-editor.desktop', 'org.gnome.DejaDup.desktop', 'org.gnome.baobab.desktop', 'org.gnome.DiskUtility.desktop', 'im-config.desktop', 'org.gnome.Logs.desktop', 'org.freedesktop.MalcontentControl.desktop', 'org.gnome.Sysprof.desktop', 'org.gnome.SystemMonitor.desktop', 'org.gnome.tweaks.desktop', 'software-properties-gtk.desktop', 'software-properties-drivers.desktop', 'gnome-language-selector.desktop', 'configng.desktop']
+
+	[org/gnome/desktop/app-folders/folders/Utilities]
+	$(printf '%b' "$utilities_name")
+	apps=['org.gnome.Decibels.desktop', 'org.gnome.Connections.desktop', 'org.gnome.Papers.desktop', 'org.gnome.Evince.desktop', 'org.gnome.FileRoller.desktop', 'org.gnome.font-viewer.desktop', 'org.gnome.Loupe.desktop', 'org.gnome.seahorse.Application.desktop', 'org.gnome.Seahorse.desktop', 'org.gnome.Characters.desktop', 'com.github.xournalpp.xournalpp.desktop']
+EOF
 
 dconf update
 

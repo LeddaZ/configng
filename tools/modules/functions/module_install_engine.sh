@@ -1076,7 +1076,10 @@ install_grub_install() {
 	mount --bind /proc "$rootfs/proc"
 	mount --make-rslave --rbind /sys "$rootfs/sys"
 	local rc=0
-	chroot "$rootfs" /bin/bash -c "$grub_cmd" >>"$INSTALL_LOG" 2>&1 || rc=1
+	# The image clone runs grub-install during the copy (install_image_grub_start).
+	if [[ "${INSTALL_GRUB_INSTALLED:-0}" != 1 ]]; then
+		chroot "$rootfs" /bin/bash -c "$grub_cmd" >>"$INSTALL_LOG" 2>&1 || rc=1
+	fi
 	chroot "$rootfs" /bin/bash -c "grub-mkconfig -o /boot/grub/grub.cfg" >>"$INSTALL_LOG" 2>&1 || rc=1
 	# os-prober is unreliable inside the install chroot (it often misses Windows),
 	# so also regenerate grub.cfg once on the first real boot.
@@ -1178,7 +1181,9 @@ install_setup_grub_firstboot() {
 
 		[Service]
 		Type=oneshot
-		ExecStart=/usr/sbin/update-grub
+		# armbian-firstrun runs update-grub at the same boot. Both write
+		# grub.cfg.new: one lock for all update-grub runs of the first boot.
+		ExecStart=/usr/bin/flock /run/lock/armbian-update-grub /usr/sbin/update-grub
 		ExecStartPost=-/usr/bin/systemctl --no-reload disable armbian-grub-update.service
 		ExecStartPost=-/bin/rm -f /etc/systemd/system/armbian-grub-update.service
 
@@ -1849,6 +1854,7 @@ install_crypt_packages() {
 	for p in cryptsetup cryptsetup-initramfs; do
 		dpkg -s "$p" 2>/dev/null | grep -q '^Status: install ok installed' || echo "$p"
 	done
+	install_crypt_security_key_enabled && install_security_key_packages
 	if [[ "${CRYPTROOT_SSH_UNLOCK:-no}" == yes ]]; then
 		dpkg -s dropbear-initramfs 2>/dev/null | grep -q '^Status: install ok installed' || echo dropbear-initramfs
 	fi
@@ -1876,6 +1882,12 @@ install_crypt_check() {
 	if [[ "$CRYPTROOT_AUTOUNLOCK" != yes && -z "${CRYPTROOT_PASSPHRASE:-}" ]]; then
 		install_log ERR "crypt: set a passphrase or the autounlock"
 		return "$INSTALL_EX_USAGE"
+	fi
+	if install_crypt_security_key_enabled; then
+		install_security_key_supported \
+			|| { install_log ERR "crypt: this system cannot unlock with a security key (armbian-fido2 hook, systemd-cryptenroll, libfido2)"; return "$INSTALL_EX_TOOL"; }
+		install_security_key_present \
+			|| { install_log ERR "crypt: no security key found: insert it"; return "$INSTALL_EX_USAGE"; }
 	fi
 	if [[ "$CRYPTROOT_SSH_UNLOCK" == yes ]]; then
 		[[ "$CRYPTROOT_SSH_UNLOCK_PORT" =~ ^[0-9]+$ ]] \
@@ -1921,6 +1933,302 @@ install_crypt_format() {
 	[[ -b "/dev/mapper/$INSTALL_CRYPT_OPEN" ]] \
 		|| { install_log ERR "crypt: /dev/mapper/$INSTALL_CRYPT_OPEN missing after open"; return "$INSTALL_EX_FORMAT"; }
 	install_log INFO "crypt: $part is LUKS, open at /dev/mapper/$INSTALL_CRYPT_OPEN"
+	if install_crypt_security_key_enabled; then
+		install_crypt_security_key "$part" "$keyfile" || { install_crypt_close; return "$INSTALL_EX_FORMAT"; }
+	fi
+}
+
+# ---- security key (FIDO2) ---------------------------------------------------
+#
+#   CRYPTROOT_SECURITY_KEY=yes      a FIDO2 security key unlocks the root at
+#                                   boot, with a touch. A recovery key unlocks
+#                                   without it. No keyfile stays in the initramfs.
+#   CRYPTROOT_RECOVERY_KEY_FILE     where to write the recovery key (mode 600).
+#                                   Unset: the CLI prints it at the end.
+# The target needs the armbian-fido2 initramfs hook (armbian-bsp-cli). The
+# install makes a new volume key, so the key slot protects this disk only.
+
+install_crypt_security_key_enabled() { [[ "${CRYPTROOT_SECURITY_KEY:-no}" == yes ]]; }
+
+install_security_key_supported() {
+	# True when the running system, and so its copy, can unlock with a key.
+	[[ -f /usr/share/initramfs-tools/hooks/armbian-fido2 ]] \
+		&& command -v systemd-cryptenroll >/dev/null 2>&1 \
+		&& compgen -G '/usr/lib/*/cryptsetup/libcryptsetup-token-systemd-fido2.so' >/dev/null \
+		&& compgen -G '/usr/lib/*/libfido2.so.1' >/dev/null
+}
+
+install_security_key_packages() {
+	# Echo the packages that the security key unlock still needs. Releases
+	# before systemd 256 (bookworm, noble) have the token plugin in systemd.
+	compgen -G '/usr/lib/*/libfido2.so.1' >/dev/null || echo libfido2-1
+	if ! command -v systemd-cryptenroll >/dev/null 2>&1 \
+		|| ! compgen -G '/usr/lib/*/cryptsetup/libcryptsetup-token-systemd-fido2.so' >/dev/null; then
+		echo systemd-cryptsetup
+	fi
+	return 0
+}
+
+install_security_key_offered() {
+	# True when the security key unlock works now, or after an install of
+	# packages that the archive has. Board images lack systemd-cryptsetup.
+	# A copy of a non-live image does not get host packages: the image itself
+	# must unlock with the key. Only a live session carries them (the overlay).
+	local img p
+	if img="$(install_image_source)" && ! install_image_is_live_root "$img"; then
+		install_image_key_ok "$img" || return 1
+	fi
+	install_security_key_supported && return 0
+	[[ -f /usr/share/initramfs-tools/hooks/armbian-fido2 ]] || return 1
+	for p in $(install_security_key_packages); do
+		LC_ALL=C apt-cache policy "$p" 2>/dev/null | grep -q '^  Candidate: [^(]' || return 1
+	done
+}
+
+install_security_key_target_ok() {
+	# install_security_key_target_ok <target_root> - the target initramfs can
+	# unlock with the key. A copy of an image does not get host packages.
+	local root="$1"
+	[[ -f "$root/usr/share/initramfs-tools/hooks/armbian-fido2" ]] \
+		&& compgen -G "$root/usr/lib/*/cryptsetup/libcryptsetup-token-systemd-fido2.so" >/dev/null \
+		&& compgen -G "$root/usr/lib/*/libfido2.so.1" >/dev/null
+}
+
+install_image_key_ok() {
+	# install_image_key_ok <image> - a copy of <image> can unlock with the key.
+	# The live root gets the host packages. A LUKS image opens with
+	# INSTALL_IMAGE_KEY, as for the clone.
+	local img="$1" key="${INSTALL_IMAGE_KEY:-/etc/rootfs.key}" map="armbian-image-key"
+	local log="${INSTALL_LOG:-/dev/null}" mnt dev="$1" opened=0 busy=0 rc=1
+	install_image_is_live_root "$img" && return 0
+	mnt="$(mktemp -d)" || return 1
+	if install_image_is_luks "$img"; then
+		cryptsetup open --readonly --key-file "$key" "$img" "$map" >>"$log" 2>&1 && opened=1 && dev="/dev/mapper/$map"
+	fi
+	if mount -o ro "$dev" "$mnt" 2>>"$log"; then
+		install_security_key_target_ok "$mnt" && rc=0
+		umount "$mnt" 2>>"$log" || busy=1
+	fi
+	if [[ "$opened" == 1 && "$busy" == 0 ]]; then
+		cryptsetup close "$map" >>"$log" 2>&1 || busy=1
+	fi
+	# rmdir fails while the mount stays. A mount or a mapping that stays would
+	# keep the image in use.
+	rmdir "$mnt" 2>/dev/null
+	[[ "$busy" == 0 ]] || { install_log ERR "image: cannot release the key check of $img (mount $mnt, mapping $map)"; return 1; }
+	return "$rc"
+}
+
+install_security_key_present() {
+	# True when a FIDO2 device is plugged in: a hidraw node with the FIDO usage page 0xF1D0.
+	local d
+	for d in /sys/class/hidraw/hidraw*; do
+		[[ -r "$d/device/report_descriptor" ]] || continue
+		[[ "$(od -An -tx1 -v "$d/device/report_descriptor" | tr -d ' \n')" == *06d0f1* ]] && return 0
+	done
+	return 1
+}
+
+install_recovery_code() {
+	# 8 groups of 5 digits, about 133 bits, as armbian-security-key. Digits:
+	# the same keys on most keyboard layouts.
+	local d="" i code=""
+	while (( ${#d} < 40 )); do d+="$(head -c 1024 /dev/urandom | LC_ALL=C tr -dc 0-9)"; done
+	for (( i = 0; i < 40; i += 5 )); do code+="${d:i:5}-"; done
+	printf '%s' "${code%-}"
+}
+
+install_key_touch() {
+	# install_key_touch create|confirm|done
+	# The wizard shows why the key blinks. --progress: a "touch <step>" line on
+	# stdout. Else a note on stderr.
+	if [[ "${INSTALL_KEY_EVENTS:-0}" == 1 ]]; then
+		echo "touch $1"
+	else
+		case "$1" in
+			create) echo "Touch the security key: it makes the disk key." >&2 ;;
+			confirm) echo "Touch the security key again: it confirms the disk key." >&2 ;;
+		esac
+	fi
+}
+
+install_crypt_security_key() {
+	# install_crypt_security_key <luks_partition> <keyfile>
+	# Enroll the security key and a recovery key. With autounlock, then remove
+	# the keyfile slot: the key replaces it. A passphrase stays valid.
+	local part="$1" keyfile="$2" rk tmp rc=0
+	local -a unlock addkey
+	if [[ "$CRYPTROOT_AUTOUNLOCK" == yes ]]; then
+		unlock=(--unlock-key-file="$keyfile")
+		addkey=(--key-file "$keyfile")
+	else
+		addkey=(--key-file -)
+	fi
+	install_log INFO "crypt: waiting for a touch of the security key"
+	install_key_touch create
+	local out
+	out="$(mktemp)" || return "$INSTALL_EX_FORMAT"
+	# The second touch: systemd-cryptenroll asks the key for the disk secret.
+	PASSWORD="${CRYPTROOT_PASSPHRASE:-}" systemd-cryptenroll "${unlock[@]}" --fido2-device=auto \
+		--fido2-with-client-pin=no --fido2-with-user-presence=yes "$part" 2>&1 \
+		| while IFS= read -r l; do
+			printf '%s\n' "$l" >>"$out"
+			[[ "$l" == *"secret key generation"* ]] && install_key_touch confirm
+		done
+	rc="${PIPESTATUS[0]}"
+	install_key_touch done
+	cat "$out" >>"$INSTALL_LOG"
+	if [[ "$rc" != 0 ]]; then
+		# The cause for the user: the last message of systemd-cryptenroll.
+		echo "The security key was not enrolled: $(grep -v '^(Hint\|^Please\|^Initializing\|^Generating\|^In order' "$out" | tail -n 1)" >&2
+		rm -f "$out"
+		install_log ERR "crypt: the security key was not enrolled"
+		return "$INSTALL_EX_FORMAT"
+	fi
+	rm -f "$out"
+	rk="$(install_recovery_code)"
+	tmp="$(umask 077; mktemp)" || return "$INSTALL_EX_FORMAT"
+	printf '%s' "$rk" >"$tmp" || rc=1
+	# PBKDF2: argon2 can run out of memory in the initramfs of a small board.
+	if [[ "$rc" == 0 && "$CRYPTROOT_AUTOUNLOCK" == yes ]]; then
+		cryptsetup luksAddKey -q --pbkdf pbkdf2 "${addkey[@]}" "$part" "$tmp" >>"$INSTALL_LOG" 2>&1 || rc=1
+	elif [[ "$rc" == 0 ]]; then
+		printf '%s' "$CRYPTROOT_PASSPHRASE" | cryptsetup luksAddKey -q --pbkdf pbkdf2 "${addkey[@]}" "$part" "$tmp" >>"$INSTALL_LOG" 2>&1 || rc=1
+	fi
+	# A systemd-recovery token names the slot: systemd-cryptenroll
+	# --wipe-slot=recovery revokes a lost recovery key.
+	[[ "$rc" == 0 ]] && { install_luks_tag_slot "$part" "$tmp" systemd-recovery \
+		|| install_log WARN "crypt: the recovery key slot has no token: it cannot be revoked by type"; }
+	shred -u "$tmp" 2>/dev/null || rm -f "$tmp"
+	[[ "$rc" == 0 ]] || { install_log ERR "crypt: the recovery key was not added"; return "$INSTALL_EX_FORMAT"; }
+	if [[ "$CRYPTROOT_AUTOUNLOCK" == yes ]]; then
+		cryptsetup luksRemoveKey "$part" "$keyfile" >>"$INSTALL_LOG" 2>&1 \
+			|| { install_log ERR "crypt: cannot remove the install keyfile slot"; return "$INSTALL_EX_FORMAT"; }
+	fi
+	INSTALL_RECOVERY_KEY="$rk"
+	# Line 2: the LUKS UUID, for a recovery key file on a USB stick (--api recovery-usb).
+	if [[ -n "${CRYPTROOT_RECOVERY_KEY_FILE:-}" ]]; then
+		# A new private file, renamed over the old one: an existing file keeps
+		# its mode, and mv replaces a link in place of its target.
+		local out
+		out="$(umask 077; mktemp "$CRYPTROOT_RECOVERY_KEY_FILE.XXXXXX")" \
+			&& printf '%s\n%s\n' "$rk" "$(cryptsetup luksUUID "$part")" >"$out" \
+			&& mv -fT "$out" "$CRYPTROOT_RECOVERY_KEY_FILE" \
+			|| { rm -f "$out"; install_log ERR "crypt: cannot write $CRYPTROOT_RECOVERY_KEY_FILE"; return "$INSTALL_EX_FORMAT"; }
+	fi
+	install_log INFO "crypt: the security key and a recovery key unlock $part"
+}
+
+install_luks_slot_of() {
+	# install_luks_slot_of <luks_device> <keyfile> - the key slot that <keyfile> opens.
+	LC_ALL=C cryptsetup open --test-passphrase -v --key-file "$2" "$1" 2>&1 \
+		| sed -n 's/^Key slot \([0-9]*\) unlocked.*/\1/p'
+}
+
+install_luks_tag_slot() {
+	# install_luks_tag_slot <luks_device> <keyfile> <type> - a LUKS2 token of
+	# <type> on the slot of <keyfile>: a later tool finds the slot by type.
+	local slot
+	slot="$(install_luks_slot_of "$1" "$2")"
+	[[ "$slot" =~ ^[0-9]+$ ]] || return 1
+	printf '{"type":"%s","keyslots":["%s"]}' "$3" "$slot" | cryptsetup token import "$1" >>"$INSTALL_LOG" 2>&1
+}
+
+install_luks_slots_of_type() {
+	# install_luks_slots_of_type <luks_device> <type> - "token_id slot" lines.
+	cryptsetup luksDump --dump-json-metadata "$1" 2>/dev/null \
+		| jq -r --arg t "$2" '.tokens | to_entries[] | select(.value.type == $t) | "\(.key) \(.value.keyslots[])"'
+}
+
+_install_recovery_usb_pick() {
+	# Pure: from lsblk -J -l -b -o NAME,PKNAME,PATH,TYPE,TRAN,FSTYPE,LABEL,SIZE,MOUNTPOINTS
+	# (a flat list: PKNAME names the disk of a partition) on stdin, print
+	# "path<TAB>label<TAB>size" of the FAT and exFAT partitions on USB disks
+	# without an ISO (the install media). A desktop mounts a stick under /media
+	# or /run/media: that counts as unmounted. Another mount (a system on USB,
+	# its /boot/efi) excludes the disk.
+	jq -r '[.blockdevices[]] as $all
+		| $all[] | select(.type == "part" and (.fstype == "vfat" or .fstype == "exfat"))
+		| . as $p
+		| ($all[] | select(.type == "disk" and .name == $p.pkname)) as $d
+		| select($d.tran == "usb" and $d.fstype != "iso9660")
+		| select([$all[] | select(.name == $d.name or .pkname == $d.name)
+			| .mountpoints // [] | .[] | select(. != null)
+			| select(startswith("/media/") or startswith("/run/media/") | not)] | length == 0)
+		| select([$all[] | select(.pkname == $d.name and .fstype == "iso9660")] | length == 0)
+		| [$p.path, ($p.label // ""), ($p.size | tostring)] | @tsv'
+}
+
+install_recovery_usb_list() {
+	# The USB stick partitions that can take a recovery key file.
+	lsblk -J -l -b -o NAME,PKNAME,PATH,TYPE,TRAN,FSTYPE,LABEL,SIZE,MOUNTPOINTS 2>/dev/null | _install_recovery_usb_pick
+}
+
+install_recovery_usb() {
+	# install_recovery_usb <luks_device> <usb_partition>
+	# Add a random key file slot to <luks_device>, unlocked with the recovery
+	# key in CRYPTROOT_RECOVERY_KEY, and write the file armbian-recovery-<first
+	# 8 of the LUKS UUID>.key to <usb_partition>. The initramfs (armbian-fido2)
+	# looks for it when the security key is missing. A failure removes the slot.
+	local dev="$1" usb="$2" uuid name tmp mnt rc=0
+	[[ -n "${CRYPTROOT_RECOVERY_KEY:-}" ]] || { echo "armbian-install: CRYPTROOT_RECOVERY_KEY is not set" >&2; return "$INSTALL_EX_USAGE"; }
+	cryptsetup isLuks "$dev" 2>/dev/null || { echo "armbian-install: $dev is not LUKS" >&2; return "$INSTALL_EX_USAGE"; }
+	install_recovery_usb_list | cut -f1 | grep -qxF "$usb" \
+		|| { echo "armbian-install: $usb is not a FAT or exFAT partition on a USB stick" >&2; return "$INSTALL_EX_USAGE"; }
+	# A desktop mount: other users could read the key file. Unmount it first.
+	while findmnt -rno TARGET -S "$usb" >/dev/null 2>&1; do
+		umount "$usb" 2>/dev/null || { echo "armbian-install: $usb is in use: close its files, then try again" >&2; return "$INSTALL_EX_USAGE"; }
+	done
+	uuid="$(cryptsetup luksUUID "$dev")" || return "$INSTALL_EX_USAGE"
+	name="armbian-recovery-${uuid:0:8}.key"
+	tmp="$(umask 077; mktemp)" || return "$INSTALL_EX_FORMAT"
+	head -c 64 /dev/urandom >"$tmp" && [[ "$(stat -c %s "$tmp")" == 64 ]] || rc=1
+	# A random key: the minimum PBKDF2 cost, as armbian-security-key.
+	[[ "$rc" == 0 ]] && { printf '%s' "$CRYPTROOT_RECOVERY_KEY" | cryptsetup luksAddKey -q --pbkdf pbkdf2 --pbkdf-force-iterations 1000 \
+		--key-file - "$dev" "$tmp" >/dev/null 2>&1 || rc=2; }
+	if [[ "$rc" == 0 ]]; then
+		# Root only while the file is written: FAT has no file permissions.
+		mnt="$(mktemp -d)" && mount -o umask=077 "$usb" "$mnt" || rc=3
+		# Only this private mount, as enroll-disk --usb: a desktop that
+		# mounted the stick meanwhile would show the file to other users.
+		if [[ "$rc" == 0 ]] && ! [[ "$(findmnt -rno TARGET -S "$usb" | wc -l)" == 1 \
+			&& ",$(findmnt -rno OPTIONS "$mnt")," == *,fmask=0077,* ]]; then
+			echo "armbian-install: $usb was mounted elsewhere: unmount it, then try again" >&2
+			umount "$mnt" 2>/dev/null
+			rc=4
+		fi
+		if [[ "$rc" == 0 ]]; then
+			# The new file first: an older one stays until the new one is on the stick.
+			rm -f "$mnt/$name.new"
+			{ cat "$tmp" >"$mnt/$name.new" && sync -f "$mnt/$name.new" && mv -fT "$mnt/$name.new" "$mnt/$name" && sync -f "$mnt"; } \
+				|| { rm -f "$mnt/$name.new"; rc=3; }
+			umount "$mnt" || rc=3
+		fi
+		rmdir "$mnt" 2>/dev/null
+		[[ "$rc" == 0 ]] || cryptsetup luksRemoveKey "$dev" "$tmp" >/dev/null 2>&1
+	fi
+	# The new stick replaces the older ones: their slots go, so a lost stick
+	# stops opening the disk. Only after the new file is on the stick.
+	if [[ "$rc" == 0 ]]; then
+		local new_slot id slot
+		new_slot="$(install_luks_slot_of "$dev" "$tmp")"
+		while read -r id slot; do
+			[[ -n "$id" && "$slot" != "$new_slot" ]] || continue
+			cryptsetup luksKillSlot -q --key-file "$tmp" "$dev" "$slot" >/dev/null 2>&1 \
+				&& cryptsetup token remove --token-id "$id" "$dev" >/dev/null 2>&1 \
+				|| echo "armbian-install: cannot revoke the older recovery stick (key slot $slot)" >&2
+		done < <(install_luks_slots_of_type "$dev" armbian-recovery-usb)
+		install_luks_tag_slot "$dev" "$tmp" armbian-recovery-usb \
+			|| echo "armbian-install: the key slot of $name has no token: a new stick will not replace it" >&2
+	fi
+	shred -u "$tmp" 2>/dev/null || rm -f "$tmp"
+	case "$rc" in
+		0) echo "$name" ;;
+		1) echo "armbian-install: cannot make a key file" >&2; return "$INSTALL_EX_FORMAT" ;;
+		2) echo "armbian-install: the recovery key does not open $dev" >&2; return "$INSTALL_EX_USAGE" ;;
+		4) return "$INSTALL_EX_USAGE" ;;
+		*) echo "armbian-install: cannot write $name to $usb" >&2; return "$INSTALL_EX_TRANSFER" ;;
+	esac
 }
 
 install_crypt_close() {
@@ -1951,6 +2259,16 @@ install_source_crypt_names() {
 	return 0
 }
 
+install_initrd_rebuild_needed() {
+	# install_initrd_rebuild_needed <crypt> - true when the target needs a new
+	# initramfs also for ext4. A live boot's initramfs comes from the image:
+	# a crypt image's initramfs waits for the image's LUKS root.
+	[[ "$1" == 1 ]] || _install_live_boot || [[ -n "$(install_source_crypt_names)" ]]
+}
+
+# Overridable in tests. Impure: reads the live-boot run directory.
+_install_live_boot() { [[ -d /run/live ]]; }
+
 install_crypt_configure_target() {
 	# install_crypt_configure_target <rootfs> <luks_partition> <keyfile>
 	# Write the target's crypttab, keyfile, initramfs and dropbear settings.
@@ -1971,10 +2289,17 @@ install_crypt_configure_target() {
 	[[ -f "$hook" ]] && sed -i '/^KEYFILE_PATTERN=\/etc\/rootfs\.key$/d' "$hook"
 
 	install_crypt_enabled || return 0
+	if install_crypt_security_key_enabled && ! install_security_key_target_ok "$rootfs"; then
+		install_log ERR "crypt: the target has no FIDO2 unlock (armbian-fido2 hook, systemd-cryptsetup, libfido2-1)"
+		return "$INSTALL_EX_BOOTCFG"
+	fi
 	local uuid keyspec=none
 	uuid="$(blkid -s UUID -o value "$part" 2>/dev/null)"
 	[[ -n "$uuid" ]] || { install_log ERR "crypt: no UUID on $part"; return "$INSTALL_EX_BOOTCFG"; }
-	if [[ "$CRYPTROOT_AUTOUNLOCK" == yes ]]; then
+	# A new LUKS container: armbian-security-key enroll-disk needs this mark.
+	mkdir -p "$rootfs/etc/armbian" && touch "$rootfs/etc/armbian/luks-own-volume-key"
+	# A security key replaces the keyfile: the initramfs asks for the key.
+	if [[ "$CRYPTROOT_AUTOUNLOCK" == yes ]] && ! install_crypt_security_key_enabled; then
 		keyspec=/etc/rootfs.key
 		install -m 600 "$keyfile" "$rootfs/etc/rootfs.key" \
 			|| { install_log ERR "crypt: cannot copy the keyfile"; return "$INSTALL_EX_BOOTCFG"; }
@@ -2001,6 +2326,386 @@ install_crypt_configure_target() {
 		echo "DROPBEAR_OPTIONS=\"-I 100 -j -k -p ${CRYPTROOT_SSH_UNLOCK_PORT} -s -c cryptroot-unlock\"" >>"$dir/$conf"
 	fi
 	install_log INFO "crypt: target crypttab: $CRYPTROOT_MAPPER UUID=$uuid $keyspec luks,initramfs"
+}
+
+# ---- image clone (live ISO) -------------------------------------------------
+#
+# A live ISO carries its root as one btrfs image, /live/filesystem.btrfs, plain
+# or in a LUKS2 container with the image key (/etc/rootfs.key). The install
+# clones the image to the root partition block by block. This is much faster
+# than a file copy. The first boot grows the root (armbian-resize-filesystem).
+# A LUKS image is cloned as it is by default: the target keeps the image key
+# and the LUKS UUID until armbian-luks-rekey runs. Then the initramfs of the
+# image matches the target, and the install does not make a new one.
+#   INSTALL_IMAGE              image path (default /run/live/medium/live/filesystem.btrfs)
+#   INSTALL_IMAGE_KEY          key of a LUKS image (default /etc/rootfs.key)
+#   INSTALL_IMAGE_CLONE=no     use the file copy
+#   INSTALL_IMAGE_DECRYPT=yes  LUKS image: install without encryption
+#   INSTALL_IMAGE_REENCRYPT=yes LUKS image: new key and volume key before the grow
+#   CRYPTROOT_ENABLE=yes       new LUKS with a new key, the image cloned into it
+
+install_image_source() {
+	# Echo the image when a clone is possible: a live boot with the image.
+	local img="${INSTALL_IMAGE:-/run/live/medium/live/filesystem.btrfs}"
+	[[ "${INSTALL_IMAGE_CLONE:-yes}" != no ]] || return 1
+	_install_live_boot || [[ -n "${INSTALL_IMAGE:-}" ]] || return 1
+	[[ -f "$img" ]] || return 1
+	echo "$img"
+}
+
+install_image_is_luks() { cryptsetup isLuks "$1" >/dev/null 2>&1; }
+
+install_image_mode() {
+	# install_image_mode <image> - how the clone handles encryption:
+	#   plain   - plain image, plain target
+	#   new     - new LUKS on the target, the plain image cloned into it
+	#   keep    - LUKS image cloned as it is, image key
+	#   rekey   - as keep, then a new key and volume key
+	#   decrypt - LUKS image, plain target
+	local luks=0
+	install_image_is_luks "$1" && luks=1
+	if install_crypt_enabled; then echo new
+	elif [[ "$luks" == 0 ]]; then echo plain
+	elif [[ "${INSTALL_IMAGE_DECRYPT:-no}" == yes ]]; then echo decrypt
+	elif [[ "${INSTALL_IMAGE_REENCRYPT:-no}" == yes ]]; then echo rekey
+	else echo keep
+	fi
+}
+
+install_image_copy() {
+	# install_image_copy <src> <dst> [progress_fd] [lo] [hi]
+	# Copy <src> to the start of block device <dst> in 64 MiB pieces, with up to
+	# 8 at once: the reads of a compressed or encrypted source use more CPUs.
+	# Emit percentages lo..hi to progress_fd.
+	local src="$1" dst="$2" pfd="${3:-1}" lo="${4:-0}" hi="${5:-100}"
+	local size pieces n done=0 p last="$lo" rc_file
+	size="$(blockdev --getsize64 "$src" 2>/dev/null || stat -L -c %s "$src")" || return "$INSTALL_EX_TRANSFER"
+	(( size <= $(blockdev --getsize64 "$dst") )) \
+		|| { install_log ERR "image: $src ($size B) does not fit $dst"; return "$INSTALL_EX_NOSPACE"; }
+	pieces=$(( (size + 67108863) / 67108864 ))
+	n="$(nproc 2>/dev/null || echo 2)"; (( n > 8 )) && n=8
+	rc_file="$(mktemp)"
+	# A piece counts only when dd copied all its bytes: a zero exit status alone
+	# also covers a short read. Direct I/O needs whole 4 KiB blocks.
+	# editorconfig-checker-disable
+	{
+		seq 0 $((pieces - 1)) \
+			| xargs -P "$n" -I{} sh -c '
+				off=$(($3 * 67108864)); len=$(($4 - off)); [ "$len" -gt 67108864 ] && len=67108864
+				oflag=seek_bytes; [ $((len % 4096)) -eq 0 ] && oflag=direct,seek_bytes
+				out=$(LC_ALL=C dd if="$1" of="$2" bs=16M iflag=fullblock,skip_bytes,count_bytes oflag=$oflag skip=$off seek=$off count=$len conv=notrunc 2>&1) || { echo "$out" >&2; exit 1; }
+				got=$(printf "%s\n" "$out" | awk "/bytes/ { n = \$1 } END { print n }")
+				[ "$got" = "$len" ] || { echo "image: piece $3: $got of $len bytes" >&2; exit 1; }
+				echo ok' _ "$src" "$dst" {} "$size"
+		echo "${PIPESTATUS[1]}" >"$rc_file"
+	} 2>>"$INSTALL_LOG" | while read -r _; do
+		done=$((done + 1))
+		p=$((lo + (hi - lo) * done / pieces))
+		if ((p != last)); then echo "$p" >&"$pfd"; last=$p; fi
+	done
+	# editorconfig-checker-enable
+	local rc; rc="$(cat "$rc_file")"; rm -f "$rc_file"
+	sync
+	[[ "$rc" == 0 ]] || { install_log ERR "image: copy of $src to $dst failed ($rc)"; return "$INSTALL_EX_TRANSFER"; }
+	install_log INFO "image: $src copied to $dst ($size B, $n at once)"
+}
+
+install_image_fix_btrfs() {
+	# install_image_fix_btrfs <device> - a new filesystem UUID. The clone then
+	# does not collide with the live root. The first boot grows it.
+	# btrfstune -u, not -m: GRUB reads the root without a /boot partition.
+	local dev="$1"
+	btrfstune -f -u "$dev" >>"$INSTALL_LOG" 2>&1 \
+		|| { install_log ERR "image: btrfstune -u $dev failed"; return "$INSTALL_EX_FORMAT"; }
+	btrfs device scan "$dev" >>"$INSTALL_LOG" 2>&1 || true
+}
+
+install_image_keeps_initramfs() {
+	# install_image_keeps_initramfs <mode> <image> - true when the initramfs
+	# that the install copies boots the target: the running /boot comes from
+	# this image (the live root), and the mode keeps its boot setup: no
+	# encryption, or the LUKS image as it is with the mapper name of the image
+	# (armbian-root) and without SSH unlock.
+	install_image_is_live_root "$2" || return 1
+	case "$1" in
+		plain) return 0 ;;
+		keep) [[ "${CRYPTROOT_MAPPER:-armbian-root}" == armbian-root && "${CRYPTROOT_SSH_UNLOCK:-no}" != yes ]] ;;
+		*) return 1 ;;
+	esac
+}
+
+install_image_is_live_root() {
+	# install_image_is_live_root <image> - the live system runs from <image>.
+	_install_live_boot && [[ "$(readlink -f "$1")" == "$(readlink -f /run/live/medium/live/filesystem.btrfs)" ]]
+}
+
+install_crypt_payload_offset_mib() {
+	# install_crypt_payload_offset_mib <data_bytes> - the LUKS data offset in MiB
+	# that luksFormat with CRYPTROOT_PARAMETERS gives: a format of a sparse
+	# temporary file, read back with luksDump. The minimum PBKDF2 cost keeps it
+	# fast; it does not change the layout.
+	local data="$1" tmp key params=() fast=(--pbkdf pbkdf2 --pbkdf-force-iterations 1000) off
+	read -r -a params <<<"${CRYPTROOT_PARAMETERS:-}"
+	# PBKDF options of the user conflict with the fast settings. Keep them as
+	# they are: the probe then also rejects bad values before the wipe.
+	[[ " ${params[*]} " =~ \ (--pbkdf|--pbkdf-force-iterations|--iter-time|-i|--pbkdf-memory|--pbkdf-parallel)(=|\ ) ]] && fast=()
+	tmp="$(mktemp)" && key="$(mktemp)" || return 1
+	head -c 32 /dev/urandom >"$key"
+	truncate -s $((data + 1024 * 1048576)) "$tmp"
+	if cryptsetup luksFormat -q "${params[@]}" "${fast[@]}" --key-file "$key" "$tmp" >>"$INSTALL_LOG" 2>&1; then
+		# LUKS2: "offset: <bytes> [bytes]" of the data segment. LUKS1: "Payload offset: <sectors>".
+		off="$(LC_ALL=C cryptsetup luksDump "$tmp" 2>/dev/null | awk '
+			/^Payload offset:/ { print $3 * 512; exit }
+			/^Data segments:/ { d = 1 }
+			d && /^[[:space:]]*offset:/ { print $2; exit }')"
+	fi
+	rm -f "$tmp" "$key"
+	[[ "$off" =~ ^[0-9]+$ ]] || { install_log ERR "crypt: cannot read the LUKS data offset of CRYPTROOT_PARAMETERS '${CRYPTROOT_PARAMETERS:-}'"; return 1; }
+	echo $(((off + 1048575) / 1048576))
+}
+
+install_image_check() {
+	# install_image_check <image> <mode> <disk_bytes> <plan> - before the disk
+	# is wiped: the image fits the root partition of the plan, and its default
+	# subvolume is @, which fstab and GRUB name.
+	local img="$1" mode="$2" cap="$3" plan="$4" size need reserved root sub="" map="armbian-image-check" key="${INSTALL_IMAGE_KEY:-/etc/rootfs.key}"
+	# -L: INSTALL_IMAGE can be a link.
+	size="$(stat -L -c %s "$img")" || return "$INSTALL_EX_TRANSFER"
+	# The start offset and the other partitions of the plan, in MiB. Mode new
+	# adds a LUKS header. 16 MiB for the alignment.
+	reserved="$(awk -F'[=:]' '/^start=/ { r += $2 } /^part=/ && $2 != "root" && $3 ~ /^[0-9]+MiB$/ { r += $3 + 0 } END { print r + 0 }' <<<"$plan")"
+	# Mode new: the LUKS header. Its size follows CRYPTROOT_PARAMETERS (--offset,
+	# --align-payload, ...): measure it.
+	if [[ "$mode" == new ]]; then
+		local off
+		off="$(install_crypt_payload_offset_mib "$size")" || return "$INSTALL_EX_FORMAT"
+		reserved=$((reserved + off))
+	fi
+	need=$((size + (reserved + 16) * 1048576))
+	((cap >= need)) || { install_log ERR "image: $img ($size B) does not fit the disk ($cap B)"; return "$INSTALL_EX_NOSPACE"; }
+	if install_image_is_live_root "$img"; then
+		sub="$(findmnt -no FSROOT /run/live/rootfs/filesystem.btrfs 2>/dev/null)"
+	else
+		root="$(mktemp -d)" || return "$INSTALL_EX_TRANSFER"
+		local dev="$img" opened=0
+		if install_image_is_luks "$img"; then
+			cryptsetup open --readonly --key-file "$key" "$img" "$map" >>"$INSTALL_LOG" 2>&1 && opened=1 && dev="/dev/mapper/$map"
+		fi
+		local busy=0
+		if mount -o ro "$dev" "$root" 2>>"$INSTALL_LOG"; then
+			sub="/$(btrfs subvolume get-default "$root" 2>/dev/null | awk '{ print $NF }')"
+			umount "$root" 2>>"$INSTALL_LOG" || busy=1
+		fi
+		if [[ "$opened" == 1 && "$busy" == 0 ]]; then
+			cryptsetup close "$map" >>"$INSTALL_LOG" 2>&1 || busy=1
+		fi
+		# A mount or a mapping that stays would keep the image in use: stop here.
+		[[ "$busy" == 0 ]] || { install_log ERR "image: cannot release the check of $img (mount $root, mapping $map)"; return "$INSTALL_EX_TRANSFER"; }
+		rmdir "$root"
+	fi
+	[[ "$sub" == /@ ]] || { install_log ERR "image: the default subvolume of $img is '${sub:-unknown}', not @"; return "$INSTALL_EX_FORMAT"; }
+}
+
+install_image_clone_root() {
+	# install_image_clone_root <image> <mode> <root_partition> <keyfile_out> [progress_fd]
+	# <mode>: from install_image_mode.
+	# Clone the image to the root partition. Set INSTALL_IMAGE_ROOT_DEV to the
+	# device to mount: the partition, or the opened LUKS mapping. <keyfile_out>
+	# gets the key of the target when it is LUKS with a key file.
+	local img="$1" mode="$2" part="$3" keyfile="$4" pfd="${5:-1}" src dev rc=0
+	INSTALL_IMAGE_ROOT_DEV=""
+	local key="${INSTALL_IMAGE_KEY:-/etc/rootfs.key}" imgmap="armbian-image"
+	install_log INFO "image: clone $img to $part, mode $mode"
+	case "$mode" in
+		keep|rekey|decrypt)
+			[[ -r "$key" ]] || { install_log ERR "image: $img is LUKS, but $key is missing"; return "$INSTALL_EX_FORMAT"; } ;;
+	esac
+	# The source of a plain target: the image, or the opened LUKS image.
+	src="$img"
+	if [[ "$mode" == decrypt ]] || { [[ "$mode" == new ]] && install_image_is_luks "$img"; }; then
+		cryptsetup open --readonly --key-file "$key" "$img" "$imgmap" >>"$INSTALL_LOG" 2>&1 \
+			|| { install_log ERR "image: cannot open $img"; return "$INSTALL_EX_FORMAT"; }
+		src="/dev/mapper/$imgmap"
+	fi
+	case "$mode" in
+		plain|decrypt)
+			install_image_copy "$src" "$part" "$pfd" 0 85 || rc=$?
+			dev="$part" ;;
+		new)
+			install_crypt_format "$part" "$keyfile" || rc=$?
+			[[ "$rc" == 0 ]] && { install_image_copy "$src" "/dev/mapper/$INSTALL_CRYPT_OPEN" "$pfd" 0 85 || rc=$?; }
+			dev="/dev/mapper/$INSTALL_CRYPT_OPEN" ;;
+		keep|rekey)
+			# The LUKS UUID of the image stays: the initramfs of the image names it.
+			install_image_copy "$img" "$part" "$pfd" 0 85 || rc=$?
+			if [[ "$rc" == 0 && "$mode" == rekey ]]; then
+				install_image_rekey "$part" "$key" "$keyfile" || rc=$?
+			elif [[ "$rc" == 0 ]]; then
+				install -m 600 "$key" "$keyfile" || rc=$INSTALL_EX_FORMAT
+			fi
+			# The mapping covers the partition. The first boot grows btrfs in it.
+			if [[ "$rc" == 0 ]]; then
+				cryptsetup open --key-file "$keyfile" "$part" "$INSTALL_CRYPT_OPEN" >>"$INSTALL_LOG" 2>&1 \
+					|| { install_log ERR "image: cannot open LUKS on $part"; rc=$INSTALL_EX_FORMAT; }
+			fi
+			dev="/dev/mapper/$INSTALL_CRYPT_OPEN" ;;
+	esac
+	[[ "$src" == "/dev/mapper/$imgmap" ]] && cryptsetup close "$imgmap" >>"$INSTALL_LOG" 2>&1
+	[[ "$rc" == 0 ]] || return "$rc"
+	udevadm settle >>"$INSTALL_LOG" 2>&1 || true
+	install_image_fix_btrfs "$dev" || return
+	INSTALL_IMAGE_ROOT_DEV="$dev"
+}
+
+install_image_grub_start() {
+	# install_image_grub_start <boot_partition> <esp_partition>
+	# Run grub-install from the live system in the background, during the clone.
+	# The target is a clone of the live system: the same GRUB. It needs a /boot
+	# partition: the root does not exist yet. install_image_grub_wait ends it.
+	local boot="$1" esp="$2" arch
+	INSTALL_GRUB_BG="" INSTALL_GRUB_INSTALLED=0
+	case "$(uname -m)" in
+		x86_64) arch=x86_64-efi ;;
+		aarch64) arch=arm64-efi ;;
+		riscv64) arch=riscv64-efi ;;
+		*) return 0 ;;
+	esac
+	command -v grub-install >/dev/null && [[ -d "/usr/lib/grub/$arch" ]] || return 0
+	INSTALL_GRUB_BG="$(mktemp -d)" || return 0
+	mount "$boot" "$INSTALL_GRUB_BG" || { rmdir "$INSTALL_GRUB_BG"; INSTALL_GRUB_BG=""; return 0; }
+	mkdir -p "$INSTALL_GRUB_BG/efi"
+	mount "$esp" "$INSTALL_GRUB_BG/efi" || { umount "$INSTALL_GRUB_BG"; rmdir "$INSTALL_GRUB_BG"; INSTALL_GRUB_BG=""; return 0; }
+	# Same as install_grub_install, mode solo.
+	grub-install --target="$arch" --efi-directory="$INSTALL_GRUB_BG/efi" --boot-directory="$INSTALL_GRUB_BG" \
+		--bootloader-id=Armbian --removable >>"$INSTALL_LOG" 2>&1 &
+	INSTALL_GRUB_PID=$!
+}
+
+install_image_grub_wait() {
+	# Wait for install_image_grub_start. On success, install_grub_install only
+	# writes grub.cfg. On failure, it runs grub-install as usual. Returns an
+	# error when a temporary mount stays.
+	[[ -n "${INSTALL_GRUB_BG:-}" ]] || return 0
+	if wait "$INSTALL_GRUB_PID"; then
+		INSTALL_GRUB_INSTALLED=1
+	else
+		install_log WARN "image: grub-install during the clone failed, running it again"
+	fi
+	# A busy mount keeps the target in use: detach it at least, else stop.
+	local m rc=0
+	for m in "$INSTALL_GRUB_BG/efi" "$INSTALL_GRUB_BG"; do
+		umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null \
+			|| { install_log ERR "image: cannot unmount $m"; rc=$INSTALL_EX_BOOTLOADER; }
+	done
+	[[ "$rc" == 0 ]] || return "$rc"
+	rmdir "$INSTALL_GRUB_BG" 2>/dev/null
+	INSTALL_GRUB_BG=""
+}
+
+install_image_rekey() {
+	# install_image_rekey <luks_partition> <image_key> <keyfile_out>
+	# A new key file and a new volume key. The pass covers the whole partition,
+	# also the space after the image: no data there stays under the shared image
+	# key. Its time grows with the partition size. Off by default.
+	local part="$1" key="$2" keyfile="$3"
+	( umask 077; head -c 64 /dev/urandom >"$keyfile" ) || return "$INSTALL_EX_FORMAT"
+	cryptsetup luksAddKey --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file "$key" "$part" "$keyfile" >>"$INSTALL_LOG" 2>&1 \
+		&& cryptsetup luksRemoveKey "$part" "$key" >>"$INSTALL_LOG" 2>&1 \
+		&& cryptsetup reencrypt -q --resilience none --key-file "$keyfile" --pbkdf pbkdf2 --pbkdf-force-iterations 1000 "$part" >>"$INSTALL_LOG" 2>&1 \
+		|| { install_log ERR "image: re-encryption of $part failed"; return "$INSTALL_EX_FORMAT"; }
+	install_log INFO "image: $part has a new key and volume key"
+}
+
+install_image_live_changes() {
+	# install_image_live_changes <target_root> [upper]
+	# Put the changes of the live session (the overlay upper layer: users, Wi-Fi,
+	# settings) onto the target, then remove the live-only files that the ISO
+	# lists in /etc/armbian-live-files. Overlay whiteouts delete their path.
+	local root="$1" upper="${2:-/run/live/overlay/rw}"
+	if [[ -d "$upper" ]]; then
+		# The clone has the size of the image. The changes can be larger (the
+		# packages of a desktop switch in the apt cache): grow first.
+		install_image_grow_root "$root"
+		install_image_overlay_copy "$root" "$upper" || return
+	fi
+	install_image_target_cleanup "$root"
+}
+
+install_image_grow_root() {
+	# install_image_grow_root <target_root> - grow the file system to its device.
+	# A failure only warns: the first boot grows it too.
+	local root="$1" fs dev
+	fs=$(findmnt -no FSTYPE --target "$root" 2> /dev/null)
+	case "$fs" in
+		btrfs) btrfs filesystem resize max "$root" >> "$INSTALL_LOG" 2>&1 ;;
+		ext4)
+			dev=$(findmnt -no SOURCE --target "$root" 2> /dev/null)
+			resize2fs "${dev%%[*}" >> "$INSTALL_LOG" 2>&1
+		;;
+		*) return 0 ;;
+	esac || install_log WARN "image: cannot grow the ${fs} root on ${root}"
+	return 0
+}
+
+_install_rsync_exclude() {
+	# _install_rsync_exclude <path> - print a NUL-terminated rsync exclude entry
+	# (--from0) that matches only /<path>. rsync reads * ? [ as wildcards, and
+	# then a backslash as an escape. Parameter expansion keeps every byte, also
+	# a trailing newline: no command substitution.
+	local n="$1"
+	[[ "$n" == *[\*\?\[]* ]] || { printf '/%s\0' "$n"; return; }
+	n="${n//\\/\\\\}"
+	n="${n//\*/\\*}"
+	n="${n//\?/\\?}"
+	n="${n//\[/\\[}"
+	n="${n//\]/\\]}"
+	printf '/%s\0' "$n"
+}
+
+install_image_overlay_copy() {
+	# install_image_overlay_copy <target_root> <upper> - the overlay upper layer
+	# onto the target. A whiteout deletes its path.
+	local root="$1" upper="$2" rel wh
+	wh="$(mktemp)" || return "$INSTALL_EX_TRANSFER"
+	# A whiteout: a character device 0:0. The exclude file is NUL-terminated
+	# (--from0): a name can hold a newline. rsync reads a name with * ? [ as a
+	# wildcard pattern: escape them, and the backslash, in such a name.
+	while IFS= read -r -d '' rel; do
+		[[ "$(stat -c '%t:%T' "$upper/$rel")" == 0:0 ]] || continue
+		rm -rf "${root:?}/$rel"
+		_install_rsync_exclude "$rel" >>"$wh"
+	done < <(cd "$upper" && find . -xdev -type c -printf '%P\0')
+	# The exclude list of the installer, in the same format.
+	[[ -f "${INSTALL_EXCLUDE:-}" ]] && grep -v -e '^[[:space:]]*$' -e '^[#;]' "$INSTALL_EXCLUDE" | tr '\n' '\0' >>"$wh"
+	# An opaque directory hides the lower directory: empty it first.
+	while IFS= read -r -d '' rel; do
+		[[ "$(getfattr --only-values -n trusted.overlay.opaque "$upper/$rel" 2>/dev/null)" == y ]] || continue
+		find "${root:?}/$rel" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null
+	done < <(cd "$upper" && find . -xdev -mindepth 1 -type d -printf '%P\0')
+	rsync -aHAX --from0 --exclude-from="$wh" "$upper"/ "$root"/ >>"$INSTALL_LOG" 2>&1 \
+		|| { rm -f "$wh"; install_log ERR "image: copy of the live changes failed"; return "$INSTALL_EX_TRANSFER"; }
+	rm -f "$wh"
+}
+
+install_image_target_cleanup() {
+	# install_image_target_cleanup <target_root> - undo the live-only state of
+	# the image on the target.
+	local root="$1" rel
+	# The live session disables armbian-resize-filesystem: its root is an overlay.
+	# The target needs it: the first boot grows the cloned root.
+	if [[ -f "$root/lib/systemd/system/armbian-resize-filesystem.service" ]]; then
+		mkdir -p "$root/etc/systemd/system/multi-user.target.wants"
+		ln -sfT /lib/systemd/system/armbian-resize-filesystem.service \
+			"$root/etc/systemd/system/multi-user.target.wants/armbian-resize-filesystem.service"
+	fi
+	# The ISO empties crypttab for the live boot. The installer writes the entries.
+	[[ -f "$root/etc/crypttab" ]] && sed -i '/^# Live ISO: no encrypted volumes\.$/d' "$root/etc/crypttab"
+	if [[ -f "$root/etc/armbian-live-files" ]]; then
+		while read -r rel; do
+			[[ "$rel" == /* && "$rel" != *..* ]] || continue
+			rm -f "${root:?}$rel"
+		done <"$root/etc/armbian-live-files"
+	fi
 }
 
 install_run_scenario() {
@@ -2042,6 +2747,29 @@ install_run_scenario() {
 		|| { install_log ERR "scenario: mkfs.$fs not installed (need $(_install_fs_pkg "$fs")) - refusing to modify $disk"; return "$INSTALL_EX_TOOL"; }
 	install_fs_kernel_supported "$fs" \
 		|| { install_log ERR "scenario: running kernel cannot mount $fs (no driver) - refusing to modify $disk"; return "$INSTALL_EX_TOOL"; }
+	# A live ISO with a btrfs root image: clone it in place of the file copy.
+	# A LUKS image that stays encrypted is a LUKS root with the image key.
+	local img="" img_mode=""
+	if [[ "$fs" == btrfs ]] && img="$(install_image_source)"; then
+		img_mode="$(install_image_mode "$img")"
+		# A LUKS image stays encrypted: a boot mode without /boot apart cannot
+		# take it. Copy the files there.
+		if [[ "$img_mode" == keep || "$img_mode" == rekey ]] && ! install_crypt_mode_ok "$boot_mode"; then
+			install_log INFO "image: $boot_mode cannot boot the LUKS image, copying the files"
+			img="" img_mode=""
+		fi
+		if [[ "$img_mode" == keep || "$img_mode" == rekey ]]; then
+			CRYPTROOT_ENABLE=yes
+			CRYPTROOT_AUTOUNLOCK=yes
+		fi
+	else
+		img=""
+	fi
+	# A copy of the image does not get host packages: check it before the wipe.
+	if [[ -n "$img" ]] && install_crypt_security_key_enabled && ! install_image_key_ok "$img"; then
+		install_log ERR "crypt: image $img has no FIDO2 unlock - refusing to modify $disk"
+		return "$INSTALL_EX_TOOL"
+	fi
 	local crypt=0
 	if install_crypt_enabled; then
 		install_crypt_check "$boot_mode" || return
@@ -2066,8 +2794,15 @@ install_run_scenario() {
 			[[ -n "$table_pref" ]] && install_log INFO "scenario: inheriting source partition table '$table_pref' for $boot_mode" ;;
 	esac
 
-	local plan; plan="$(install_plan_layout "$boot_mode" "$fs" "$is_uefi" "$cap" "$sec" "$has_swap" "$table_pref" "$crypt")" \
+	# An image clone gets a /boot partition also without encryption: grub-install
+	# then runs during the clone.
+	local boot_part="$crypt"
+	[[ -n "$img" ]] && boot_part=1
+	local plan; plan="$(install_plan_layout "$boot_mode" "$fs" "$is_uefi" "$cap" "$sec" "$has_swap" "$table_pref" "$boot_part")" \
 		|| { install_log ERR "scenario: planning failed"; return "$INSTALL_EX_PARTITION"; }
+	if [[ -n "$img" ]]; then
+		install_image_check "$img" "$img_mode" "$cap" "$plan" || return
+	fi
 	install_log INFO "scenario: $boot_mode on $disk (${cap}B, ${sec}B sectors) fs=$fs crypt=$crypt"$'\n'"$plan"
 
 	# Partition, then build the mkfs map + remember the role->device mapping.
@@ -2087,14 +2822,32 @@ install_run_scenario() {
 	[[ -b "$root_dev" ]] || { install_log ERR "scenario: no root partition created"; return "$INSTALL_EX_PARTITION"; }
 	# LUKS: the filesystem goes into the opened mapping, not the partition.
 	local luks_dev="" keyfile=""
-	if [[ "$crypt" == 1 ]]; then
+	if [[ -n "$img" ]]; then
+		# The clone makes the root filesystem: format the other partitions only.
+		keyfile="$(mktemp)" || return "$INSTALL_EX_FORMAT"
+		mkfs_map="$(grep -v '^root ' <<<"$mkfs_map")"
+		if [[ -n "$mkfs_map" ]]; then
+			install_make_filesystems "$mkfs_map" || { rm -f "$keyfile"; return "$INSTALL_EX_FORMAT"; }
+		fi
+		INSTALL_GRUB_INSTALLED=0
+		[[ "$boot_mode" == uefi && -n "$boot_dev" && -n "$esp_dev" ]] && install_image_grub_start "$boot_dev" "$esp_dev"
+		install_image_clone_root "$img" "$img_mode" "$root_dev" "$keyfile" \
+			|| { local crc=$?; install_image_grub_wait; install_crypt_close; rm -f "$keyfile"; return "$crc"; }
+		install_image_grub_wait || { local grc=$?; install_crypt_close; rm -f "$keyfile"; return "$grc"; }
+		if [[ "$INSTALL_IMAGE_ROOT_DEV" == /dev/mapper/* ]]; then
+			luks_dev="$root_dev"
+			root_dev="$INSTALL_IMAGE_ROOT_DEV"
+		fi
+	elif [[ "$crypt" == 1 ]]; then
 		luks_dev="$root_dev"
 		keyfile="$(mktemp)" || return "$INSTALL_EX_FORMAT"
 		install_crypt_format "$luks_dev" "$keyfile" || { rm -f "$keyfile"; return "$INSTALL_EX_FORMAT"; }
 		root_dev="/dev/mapper/$INSTALL_CRYPT_OPEN"
 		mkfs_map="${mkfs_map/"root $luks_dev "/"root $root_dev "}"
 	fi
-	install_make_filesystems "$mkfs_map" || { install_crypt_close; rm -f "$keyfile"; return "$INSTALL_EX_FORMAT"; }
+	if [[ -z "$img" ]]; then
+		install_make_filesystems "$mkfs_map" || { install_crypt_close; rm -f "$keyfile"; return "$INSTALL_EX_FORMAT"; }
+	fi
 
 	# The shipped exclude list drops /boot from the main rootfs rsync (it belongs
 	# on its own partition/tree, synced separately below). /boot is populated into
@@ -2112,7 +2865,14 @@ install_run_scenario() {
 	# freezes at ~90% during /boot sync, grub-install and verification.
 	local rc=0
 	while :; do
-		install_transfer_rootfs "$mp" "$exclude" 1 / 0 90 || { rc=$INSTALL_EX_TRANSFER; break; }
+		if [[ -n "$img" ]]; then
+			# The image has /boot in the root. A /boot partition gets it below.
+			[[ -n "$boot_dev" ]] && find "$mp/boot" -mindepth 1 -maxdepth 1 ! -name efi -exec rm -rf {} +
+			install_image_live_changes "$mp" || { rc=$INSTALL_EX_TRANSFER; break; }
+			echo 90
+		else
+			install_transfer_rootfs "$mp" "$exclude" 1 / 0 90 || { rc=$INSTALL_EX_TRANSFER; break; }
+		fi
 		echo 92
 		# A separate boot partition must be mounted before /boot is synced onto it;
 		# a silent mount failure would leave the boot partition empty (unbootable),
@@ -2224,8 +2984,9 @@ install_run_scenario() {
 		# of an encrypted running system, which the target cannot unlock.
 		install_crypt_configure_target "$mp" "$luks_dev" "$keyfile" || { rc=$INSTALL_EX_BOOTCFG; break; }
 		local initrd_force=0
-		{ [[ "$crypt" == 1 ]] || [[ -n "$(install_source_crypt_names)" ]]; } && initrd_force=1
-		if [[ "$copy_boot" == 1 ]]; then
+		install_initrd_rebuild_needed "$crypt" && initrd_force=1
+		# A clone that keeps the boot setup of the image keeps its initramfs.
+		if [[ "$copy_boot" == 1 ]] && ! { [[ -n "$img" ]] && install_image_keeps_initramfs "$img_mode" "$img"; }; then
 			install_update_initramfs "$mp" "$fs" "$initrd_force" || { rc=$INSTALL_EX_BOOTCFG; break; }
 		fi
 
@@ -2388,7 +3149,7 @@ install_run_split() {
 
 		install_crypt_configure_target "$mp" "$luks_dev" "$keyfile" || { rc=$INSTALL_EX_BOOTCFG; break; }
 		local initrd_force=0
-		{ [[ "$crypt" == 1 ]] || [[ -n "$(install_source_crypt_names)" ]]; } && initrd_force=1
+		install_initrd_rebuild_needed "$crypt" && initrd_force=1
 		# Module root fs (btrfs/f2fs) needs its driver in the eMMC /boot initramfs.
 		# Fatal on failure - see install_run_scenario's identical guard.
 		install_update_initramfs "$mp" "$fs" "$initrd_force" || { rc=$INSTALL_EX_BOOTCFG; break; }
@@ -2548,7 +3309,7 @@ install_run_dualboot() {
 		install_gen_fstab "$root_uuid" "$fs" "$boot_uuid" ext4 "$esp_uuid" >"$mp/etc/fstab" || { rc=$INSTALL_EX_BOOTCFG; break; }
 		install_crypt_configure_target "$mp" "$luks_dev" "$keyfile" || { rc=$INSTALL_EX_BOOTCFG; break; }
 		local initrd_force=0
-		{ [[ "$crypt" == 1 ]] || [[ -n "$(install_source_crypt_names)" ]]; } && initrd_force=1
+		install_initrd_rebuild_needed "$crypt" && initrd_force=1
 		# Fatal on failure - see install_run_scenario's identical guard.
 		install_update_initramfs "$mp" "$fs" "$initrd_force" || { rc=$INSTALL_EX_BOOTCFG; break; }
 		echo 95
@@ -2703,17 +3464,56 @@ install_gpt_alt_lba() {
 		| od -An -tu8 -j32 -N8 | tr -d ' '
 }
 
+install_partuuid_refs() {
+	# install_partuuid_refs
+	# Echo the IDs that the running system names, lower case, one per line: the
+	# kernel command line, fstab, crypttab, the text files in /boot and the UEFI
+	# boot entries. A clone keeps these PARTUUIDs, so it starts like the source.
+	# Return 1 on UEFI when the boot entries cannot be read.
+	local efi=""
+	if [[ -d /sys/firmware/efi ]]; then
+		efi="$(efibootmgr -v 2>/dev/null)" || return 1
+	fi
+	{
+		cat /proc/cmdline /etc/fstab /etc/crypttab 2>/dev/null
+		grep -rIhs . /boot 2>/dev/null
+		[[ -z "$efi" ]] || echo "$efi"
+	} | grep -oiE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | tr 'A-F' 'a-f' | sort -u
+}
+
+install_clone_new_ids() {
+	# install_clone_new_ids <refs>
+	# Filter an "sfdisk -d" table: drop the disk GUID and each partition GUID that
+	# <refs> does not name. sfdisk then writes new random GUIDs. Two disks with the
+	# same GUIDs confuse tools that look a partition up by its ID.
+	awk -v refs="$1" '
+		BEGIN { n = split(refs, a, "\n"); for (i = 1; i <= n; i++) keep[a[i]] = 1 }
+		/^label-id:/ { next }
+		match($0, /uuid=[0-9A-Fa-f-]+/) {
+			if (!(tolower(substr($0, RSTART + 5, RLENGTH - 5)) in keep)) sub(/, *uuid=[0-9A-Fa-f-]+/, "")
+		}
+		{ print }'
+}
+
 install_clone_fix_table() {
-	# install_clone_fix_table <source_disk> <target_disk> <label>
+	# install_clone_fix_table <source_disk> <target_disk> <label> [refs_file]
 	# A GPT names the last sector of its disk, and has a backup header there. The
 	# copy has the values of the source. Write the table of the source to the target
 	# again: sfdisk then uses the size of the target. "sfdisk --relocate" is not
 	# enough: on a smaller target sfdisk sees no GPT, only the protective MBR, and
 	# writes nothing. Then read the primary header back: a disk can lose the write.
-	local src="$1" dst="$2" label="$3"
+	# The target gets new GPT GUIDs, except the PARTUUIDs that the system names.
+	# <refs_file> has these PARTUUIDs, or "all" to keep all partition GUIDs.
+	local src="$1" dst="$2" label="$3" refs_file="${4:-}"
 	if [[ "$label" == gpt ]]; then
-		local table last try
-		table="$(sfdisk -d "$src" 2>>"$INSTALL_LOG" | sed '/^last-lba:/d; /^device:/d')"
+		local dump table last try refs
+		dump="$(sfdisk -d "$src" 2>>"$INSTALL_LOG")" || dump=""
+		if [[ -s "$refs_file" ]]; then refs="$(<"$refs_file")"; else refs="$(install_partuuid_refs)" || refs=all; fi
+		if [[ "$refs" == all ]]; then
+			install_log WARN "clone: cannot read the UEFI boot entries: the partitions keep their GUIDs"
+			refs="$(grep -oiE 'uuid=[0-9a-f-]+' <<<"$dump" | cut -d= -f2 | tr 'A-F' 'a-f')"
+		fi
+		table="$(sed '/^last-lba:/d; /^device:/d' <<<"$dump" | install_clone_new_ids "$refs")"
 		[[ "$table" == *"label: gpt"* ]] || { install_log ERR "clone: cannot read the GPT of $src"; return "$INSTALL_EX_PARTITION"; }
 		last=$(($(blockdev --getsz "$dst") * 512 / $(blockdev --getss "$dst") - 1))
 		for try in 1 2; do
@@ -2734,8 +3534,8 @@ install_clone_fix_table() {
 install_run_clone() {
 	# install_run_clone <source_disk> <target_disk> [verify] [progress_fd]
 	# Copy the source disk to the target: checks, freeze, copy, optional compare,
-	# thaw, backup GPT. Both disks then have the same filesystem and partition IDs:
-	# the caller tells the user to remove the source before the next boot.
+	# thaw, backup GPT. Both disks then have the same filesystem IDs (a GPT target
+	# gets new GPT GUIDs): the caller tells the user to remove the source before the next boot.
 	local src="$1" dst="$2" verify="${3:-0}" pfd="${4:-1}"
 	[[ -b "$src" ]] || { install_log ERR "clone: source '$src' is not a block device"; return "$INSTALL_EX_NODEV"; }
 	[[ -b "$dst" ]] || { install_log ERR "clone: target '$dst' is not a block device"; return "$INSTALL_EX_NODEV"; }
@@ -2764,6 +3564,9 @@ install_run_clone() {
 	# cannot restore here, for the message: the exit status does not need the file.
 	local thaw_failed=79
 	stuck="$(mktemp -p /run armbian-install-clone-stuck.XXXXXX)" || stuck=/dev/null
+	# The PARTUUIDs that the copied files name: read while the source is frozen.
+	local refs
+	refs="$(mktemp -p /run armbian-install-clone-refs.XXXXXX)" || refs=""
 	# A subshell with its own trap: an error or a signal never leaves a filesystem
 	# frozen, and the caller's traps stay as they are.
 	(
@@ -2805,6 +3608,7 @@ install_run_clone() {
 			unset 'frozen[-1]'
 			install_log ERR "clone: cannot freeze or remount $m read-only"; exit "$INSTALL_EX_TRANSFER"
 		done
+		[[ -z "$refs" ]] || install_partuuid_refs >"$refs" || echo all >"$refs"
 		if [[ "$verify" == 1 ]]; then
 			install_clone_copy "$src" "$dst" "$span" "$pfd" 0 60 || exit
 			echo 61 >&"$pfd"
@@ -2816,6 +3620,7 @@ install_run_clone() {
 	) || rc=$?
 	# A filesystem still frozen: a write to the real log can block. Keep the log in /run.
 	if [[ "$rc" == "$thaw_failed" || -s "$stuck" ]]; then
+		[[ -z "$refs" ]] || rm -f "$refs"
 		local names=""
 		[[ -s "$stuck" ]] && names="$(tr '\n' ' ' <"$stuck")"
 		echo "clone: still frozen or read-only: ${names:-a source filesystem}. Log: $INSTALL_LOG" >&2
@@ -2827,8 +3632,10 @@ install_run_clone() {
 		cat "$INSTALL_LOG" >>"$real_log" 2>/dev/null; rm -f "$INSTALL_LOG"
 	fi
 	INSTALL_LOG="$real_log"
+	[[ "$rc" == 0 ]] || { [[ -z "$refs" ]] || rm -f "$refs"; return "$rc"; }
+	install_clone_fix_table "$src" "$dst" "$label" "$refs" || rc=$?
+	[[ -z "$refs" ]] || rm -f "$refs"
 	[[ "$rc" == 0 ]] || return "$rc"
-	install_clone_fix_table "$src" "$dst" "$label" || return
 	echo 100 >&"$pfd"
 	install_log INFO "clone: copied $span bytes from $src to $dst"
 }
