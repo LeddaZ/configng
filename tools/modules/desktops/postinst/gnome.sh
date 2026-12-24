@@ -1,7 +1,5 @@
 #!/bin/bash
 set +e
-# overwrite stock lightdm greeter configuration
-if [ -d /etc/armbian/lightdm ]; then cp -R /etc/armbian/lightdm /etc/; fi
 #if [ -f /etc/lightdm/slick-greeter.conf ]; then sed -i 's/armbian03-Dre0x-Minum-dark-blurred-3840x2160.jpg/armbian-4k-black-psycho-gauss.jpg/g' /etc/lightdm/slick-greeter.conf; fi
 
 # Disable Pulseaudio timer scheduling which does not work with sndhdmi driver
@@ -116,7 +114,7 @@ cat >> "$keys" <<- EOF
 	num-workspaces=4
 
 	[org/gnome/settings-daemon/plugins/power]
-	sleep-inactive-ac-timeout='0'
+	sleep-inactive-ac-timeout=0
 
 	# Clickpad right-click. Modern Lenovo / Dell / HP laptops use
 	# clickpads (no separate physical buttons under the touchpad), and

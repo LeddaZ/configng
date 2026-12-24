@@ -1,7 +1,5 @@
 #!/bin/bash
 set +e
-# overwrite stock lightdm greeter configuration
-if [ -d /etc/armbian/lightdm ]; then cp -R /etc/armbian/lightdm /etc/; fi
 #if [ -f /etc/lightdm/slick-greeter.conf ]; then sed -i 's/armbian03-Dre0x-Minum-dark-blurred-3840x2160.jpg/armbian-4k-purplepunk-gauss.jpg/g' /etc/lightdm/slick-greeter.conf; fi
 
 # Disable Pulseaudio timer scheduling which does not work with sndhdmi driver
@@ -50,7 +48,7 @@ picture-uri='file:////usr/share/backgrounds/armbian/armbian03-Dre0x-Minum-dark-3
 primary-color='#008094'
 
 [org/gnome/settings-daemon/plugins/power]
-sleep-inactive-ac-timeout='0'
+sleep-inactive-ac-timeout=0
 
 [org/gnome/desktop/interface]
 cursor-theme='DMZ-White'

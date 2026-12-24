@@ -246,8 +246,11 @@ case "$1" in
         checkpoint debug "Launching TUI"
         generate_top_menu "$json_data"
         checkpoint debug "Exited TUI"
-        # Show about this tool on exit
-        about_armbian_configng
+        # dialog draws on the normal screen. Remove the menu, keep the scrollback.
+        # Best effort: a skipped or failed clear does not fail the exit.
+        if [[ -t 1 ]]; then
+            clear -x 2> /dev/null || clear || true
+        fi
     ;;
 esac
 

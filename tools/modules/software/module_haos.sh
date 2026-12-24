@@ -101,11 +101,27 @@ function module_haos() {
 			WantedBy=multi-user.target
 			SUPERVISOR_FIX_SERVICE
 
-			if [[ -f /boot/firmware/cmdline.txt ]]; then
-				# Raspberry Pi
-				sed -i '/./ s/$/ apparmor=1 security=apparmor/' /boot/firmware/cmdline.txt
-			elif [[ -f /boot/armbianEnv.txt ]]; then
-				echo "extraargs=apparmor=1 security=apparmor" >> "/boot/armbianEnv.txt"
+			# Armbian kernels run AppArmor by default. Older kernels build it but
+			# run another LSM: turn AppArmor on at boot, then reboot. Keep the
+			# args when this boot runs AppArmor only because of them.
+			local apparmor_enabled apparmor_reboot=""
+			apparmor_enabled=$(cat /sys/module/apparmor/parameters/enabled 2> /dev/null)
+			if [[ "$apparmor_enabled" != "Y" ]] || grep -qw 'security=apparmor' /proc/cmdline; then
+				if [[ -f /boot/firmware/cmdline.txt ]]; then
+					# Raspberry Pi
+					grep -q 'apparmor=1 security=apparmor' /boot/firmware/cmdline.txt ||
+						sed -i '/./ s/$/ apparmor=1 security=apparmor/' /boot/firmware/cmdline.txt
+				elif [[ -f /boot/armbianEnv.txt ]]; then
+					# U-Boot uses only the last extraargs line: check and extend that one.
+					local last
+					last=$(grep -n '^extraargs=' /boot/armbianEnv.txt | tail -n 1 | cut -d: -f1)
+					if [[ -z "$last" ]]; then
+						echo "extraargs=apparmor=1 security=apparmor" >> /boot/armbianEnv.txt
+					elif ! sed -n "${last}p" /boot/armbianEnv.txt | grep -q 'apparmor=1 security=apparmor'; then
+						sed -i "${last} s/\$/ apparmor=1 security=apparmor/" /boot/armbianEnv.txt
+					fi
+				fi
+				[[ "$apparmor_enabled" != "Y" ]] && apparmor_reboot=yes
 			fi
 			sleep 5
 
@@ -137,8 +153,8 @@ function module_haos() {
 			srv_start supervisor-fix
 
 			# reboot related to apparmor install
-			if [[ -t 1 ]]; then
-if dialog_yesno "Reboot required" "A reboot is required to enable AppArmor. Shall we reboot now?" "Reboot" "Cancel" 7 68; then
+			if [[ -t 1 && -n "$apparmor_reboot" ]]; then
+				if dialog_yesno "Reboot required" "A reboot is required to enable AppArmor. Shall we reboot now?" "Reboot" "Cancel" 7 68; then
 					srv_power reboot
 				fi
 			fi
@@ -161,9 +177,13 @@ if dialog_yesno "Reboot required" "A reboot is required to enable AppArmor. Shal
 			fi
 			rm -f /usr/local/bin/supervisor_fix.sh
 			rm -f /etc/systemd/system/supervisor-fix.service
-			sed -i "s/ apparmor=1 security=apparmor//" /boot/armbianEnv.txt
+			if [[ -f /boot/armbianEnv.txt ]]; then
+				sed -i -E '/^extraargs=/ s/ ?apparmor=1 security=apparmor//g; /^extraargs=$/d' /boot/armbianEnv.txt
+			fi
 			# Raspberry Pi
-			sed -i "s/ apparmor=1 security=apparmor//" /boot/firmware/cmdline.txt
+			if [[ -f /boot/firmware/cmdline.txt ]]; then
+				sed -i 's/ apparmor=1 security=apparmor//g' /boot/firmware/cmdline.txt
+			fi
 			srv_daemon_reload
 		;;
 		"${commands[2]}")

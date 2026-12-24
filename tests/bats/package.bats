@@ -45,6 +45,37 @@ setup() {
 	[ "$status" -eq 0 ]
 }
 
+@test "apt_operation_progress: output without a newline does not join a status record" {
+	cat > "$STUB/apt-get" <<-'STUBEOF'
+		#!/usr/bin/env bash
+		printf 'postinst output'
+		printf 'pmstatus:demo:50.0000:Installed demo\n' >&3
+		exit 100
+	STUBEOF
+	dialog_gauge()  { cat > "$BATS_TEST_TMPDIR/gauge"; }
+	dialog_msgbox() { printf '%s\n' "$2" > "$BATS_TEST_TMPDIR/msgbox"; }
+	run apt_operation_progress install demo
+	[ "$status" -eq 100 ]
+	grep -q "Installed demo" "$BATS_TEST_TMPDIR/gauge"
+	grep -q "postinst output" "$BATS_TEST_TMPDIR/msgbox"
+	run grep -q "pmstatus" "$BATS_TEST_TMPDIR/msgbox"
+	[ "$status" -ne 0 ]
+}
+
+@test "apt_operation_progress: an update with a failed source shows a warning" {
+	cat > "$STUB/apt-get" <<-'STUBEOF'
+		#!/usr/bin/env bash
+		echo "Err:1 http://bad.example stable InRelease"
+		printf 'dlstatus:1:100.0000:Done\n' >&3
+		exit 0
+	STUBEOF
+	dialog_msgbox() { printf '%s\n' "$1" "$2" > "$BATS_TEST_TMPDIR/msgbox"; }
+	run apt_operation_progress update
+	[ "$status" -eq 0 ]
+	grep -q "Package Update Warning" "$BATS_TEST_TMPDIR/msgbox"
+	grep -q "Err:1 http://bad.example" "$BATS_TEST_TMPDIR/msgbox"
+}
+
 # Regression test for #712: disabling automatic updates (module_armbian_upgrades.sh
 # -> `pkg_remove unattended-upgrades`) used to run `apt-get -y autopurge
 # unattended-upgrades`. autopurge cascade-removes every OTHER package apt
@@ -81,11 +112,18 @@ setup() {
 	local removed_log="$BATS_TEST_TMPDIR/removed.log"
 	cat > "$STUB/apt-get" <<-STUBEOF
 		#!/usr/bin/env bash
-		if [[ "\$1" == "-y" && "\$2" == "autopurge" ]]; then
+		# Skip the options: the operation is the first other word.
+		while [[ "\$1" == -* ]]; do
+			[[ "\$1" == -o ]] && shift
+			shift
+		done
+		op=\$1
+		shift
+		if [[ "\$op" == autopurge ]]; then
 			# Real autopurge would also remove these orphaned-looking base packages.
-			printf '%s\n' "\${@:3}" coreutils libc6 dpkg >> "$removed_log"
-		elif [[ "\$1" == "-y" && "\$2" == "purge" ]]; then
-			printf '%s\n' "\${@:3}" >> "$removed_log"
+			printf '%s\n' "\$@" coreutils libc6 dpkg >> "$removed_log"
+		elif [[ "\$op" == purge ]]; then
+			printf '%s\n' "\$@" >> "$removed_log"
 		fi
 		exit 0
 	STUBEOF
